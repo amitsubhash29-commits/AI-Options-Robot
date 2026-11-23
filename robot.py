@@ -34,6 +34,7 @@ class CodespaceSelfImprovingRobot:
         self.active_qty = 0
         self.active_entry_price = 0.0
         self.active_entry_side = None
+        self.active_direction = None
         self.active_trade_target_pct = 0.0
         self.active_trade_stop_loss_pct = 0.0
         self.active_trade_peak_pct = 0.0
@@ -327,7 +328,7 @@ class CodespaceSelfImprovingRobot:
                 f"[MARKET DATA] {name} waiting for 55 candles per timeframe "
                 f"(1m={len(minute_candles)}, 5m={len(five_minute_candles)})."
             )
-            return None
+            return []
 
         current_rsi = minute["rsi"]
         atr_percent = minute["atr_percent"]
@@ -345,20 +346,27 @@ class CodespaceSelfImprovingRobot:
         five_minute_close = five_minute["last_close"]
         five_minute_ema20 = float(five_minute["ema_20"].iloc[-1])
         minute_ema9 = float(minute["fast_ema"].iloc[-1])
-        if not (
-            five_minute_close > five_minute_ema20
-            and five_minute["adx"] >= 25.0
-            and 45.0 <= current_rsi <= 56.0
-            and minute["last_close"] > minute_ema9
-        ):
-            return None
+        trend_filters = {
+            "CE": (
+                five_minute_close > five_minute_ema20
+                and five_minute["adx"] >= 25.0
+                and 45.0 <= current_rsi <= 56.0
+                and minute["last_close"] > minute_ema9
+            ),
+            "PE": (
+                five_minute_close < five_minute_ema20
+                and five_minute["adx"] >= 25.0
+                and 44.0 <= current_rsi <= 55.0
+                and minute["last_close"] < minute_ema9
+            ),
+        }
+        if not any(trend_filters.values()):
+            return []
 
         chain = self._get_option_chain(name, spot_price)
         if chain is None:
-            return None
+            return []
 
-        writing = chain["put_writing"]
-        oi_confirmation = 1.0 if writing > 0 else 0.0
         strength = min(
             abs(
                 float(
@@ -370,24 +378,35 @@ class CodespaceSelfImprovingRobot:
             2.0,
         )
         momentum = min(abs(current_rsi - 50.0) / 20.0, 1.5)
-        return {
-            "index": name,
-            "mode": "LONG",
-            "option_type": "CE",
-            "score": 3.0 + strength + momentum + oi_confirmation,
-            "spot": spot_price,
-            "chain": chain,
-            "candle": minute_candles[-1]["date"],
-            "rsi": current_rsi,
-            "adx": minute["adx"],
-            "atr_percent": atr_percent,
-            "five_minute_adx": five_minute["adx"],
-            "five_minute_close": five_minute_close,
-            "five_minute_ema20": five_minute_ema20,
-            "minute_close": minute["last_close"],
-            "minute_ema9": minute_ema9,
-            "trends_aligned": True,
-        }
+        candidates = []
+        for option_type, writing_key in (
+            ("CE", "put_writing"),
+            ("PE", "call_writing"),
+        ):
+            if not trend_filters[option_type]:
+                continue
+            oi_confirmation = 1.0 if chain[writing_key] > 0 else 0.0
+            candidates.append(
+                {
+                    "index": name,
+                    "mode": "LONG",
+                    "option_type": option_type,
+                    "score": 3.0 + strength + momentum + oi_confirmation,
+                    "spot": spot_price,
+                    "chain": chain,
+                    "candle": minute_candles[-1]["date"],
+                    "rsi": current_rsi,
+                    "adx": minute["adx"],
+                    "atr_percent": atr_percent,
+                    "five_minute_adx": five_minute["adx"],
+                    "five_minute_close": five_minute_close,
+                    "five_minute_ema20": five_minute_ema20,
+                    "minute_close": minute["last_close"],
+                    "minute_ema9": minute_ema9,
+                    "trends_aligned": True,
+                }
+            )
+        return candidates
 
     def _find_contract(self, chain, option_type, strike):
         matches = chain[option_type]
@@ -428,6 +447,7 @@ class CodespaceSelfImprovingRobot:
         exit_reason="",
         gross_pnl=None,
         pct_return=None,
+        direction=None,
     ):
         slippage_points = (
             fill_price - trigger_price
@@ -437,6 +457,7 @@ class CodespaceSelfImprovingRobot:
         fieldnames = [
             "timestamp_ist",
             "symbol",
+            "direction",
             "side",
             "qty",
             "trigger_signal_price",
@@ -451,7 +472,7 @@ class CodespaceSelfImprovingRobot:
         if file_exists and os.path.getsize(self.trade_audit_filename) > 0:
             with open(self.trade_audit_filename, "r", newline="") as audit_file:
                 reader = csv.DictReader(audit_file)
-                if "pct_return" not in (reader.fieldnames or []):
+                if not set(fieldnames).issubset(reader.fieldnames or []):
                     temp_name = None
                     try:
                         with tempfile.NamedTemporaryFile(
@@ -489,6 +510,7 @@ class CodespaceSelfImprovingRobot:
                         ZoneInfo("Asia/Kolkata")
                     ).isoformat(),
                     "symbol": symbol,
+                    "direction": direction or "",
                     "side": side,
                     "qty": quantity,
                     "trigger_signal_price": f"{trigger_price:.2f}",
@@ -511,6 +533,7 @@ class CodespaceSelfImprovingRobot:
         is_entry,
         exit_reason="",
         fallback_entry=None,
+        direction=None,
     ):
         order = self._order_details(order_id)
         if not order:
@@ -535,6 +558,7 @@ class CodespaceSelfImprovingRobot:
             else:
                 self.open_trade_audit[symbol] = {
                     "side": side,
+                    "direction": direction or "",
                     "entry_price": fill_price,
                     "quantity": quantity,
                 }
@@ -545,6 +569,7 @@ class CodespaceSelfImprovingRobot:
             self.active_qty = active_entry["quantity"]
             self.active_entry_price = active_entry["entry_price"]
             self.active_entry_side = active_entry["side"]
+            self.active_direction = active_entry.get("direction") or direction
             self.active_trade_target_pct = self.trade_target_pct
             self.active_trade_stop_loss_pct = self.trade_stop_loss_pct
         else:
@@ -566,6 +591,7 @@ class CodespaceSelfImprovingRobot:
                     self.open_trade_audit.pop(symbol, None)
                 if gross_pnl is not None:
                     self.session_pnl += gross_pnl
+                direction = direction or entry.get("direction", "")
                 if symbol == self.active_symbol:
                     self.active_qty = max(0, self.active_qty - matched_quantity)
                     if self.active_qty == 0:
@@ -580,6 +606,7 @@ class CodespaceSelfImprovingRobot:
             exit_reason=exit_reason,
             gross_pnl=gross_pnl,
             pct_return=pct_return,
+            direction=direction,
         )
         return quantity
 
@@ -594,24 +621,45 @@ class CodespaceSelfImprovingRobot:
         self.active_qty = 0
         self.active_entry_price = 0.0
         self.active_entry_side = None
+        self.active_direction = None
         self.active_trade_target_pct = 0.0
         self.active_trade_stop_loss_pct = 0.0
         self.active_trade_peak_pct = 0.0
         print("[POST-EXIT] Confirmations reset; 180-second entry cooldown started.")
 
     def _entry_is_allowed(self, candidate):
-        if not (
-            float(candidate.get("five_minute_adx", 0.0)) >= 25.0
-            and float(candidate.get("five_minute_close", 0.0))
-            > float(candidate.get("five_minute_ema20", float("inf")))
-            and 45.0 <= float(candidate.get("rsi", float("inf"))) <= 56.0
-            and float(candidate.get("minute_close", 0.0))
-            > float(candidate.get("minute_ema9", float("inf")))
-        ):
+        direction = candidate.get("option_type", "CE")
+        five_minute_close = float(candidate.get("five_minute_close", 0.0))
+        five_minute_ema20 = float(candidate.get("five_minute_ema20", float("inf")))
+        minute_close = float(candidate.get("minute_close", 0.0))
+        minute_ema9 = float(candidate.get("minute_ema9", float("inf")))
+        rsi = float(candidate.get("rsi", float("inf")))
+        if direction == "PE":
+            trend_confirmed = (
+                five_minute_close < five_minute_ema20
+                and float(candidate.get("five_minute_adx", 0.0)) >= 25.0
+                and 44.0 <= rsi <= 55.0
+                and minute_close < minute_ema9
+            )
+            required_filter = (
+                "5m close < EMA20, 5m ADX >= 25, "
+                "1m RSI 44-55, and 1m close < EMA9"
+            )
+        else:
+            trend_confirmed = (
+                five_minute_close > five_minute_ema20
+                and float(candidate.get("five_minute_adx", 0.0)) >= 25.0
+                and 45.0 <= rsi <= 56.0
+                and minute_close > minute_ema9
+            )
+            required_filter = (
+                "5m close > EMA20, 5m ADX >= 25, "
+                "1m RSI 45-56, and 1m close > EMA9"
+            )
+        if not trend_confirmed:
             print(
                 "[SKIP] Trend-pullback filter failed "
-                "(5m close > EMA20, 5m ADX >= 25, "
-                "1m RSI 45-56, and 1m close > EMA9 required)."
+                f"({required_filter} required)."
             )
             return False
 
@@ -659,6 +707,7 @@ class CodespaceSelfImprovingRobot:
             quantity,
             float(contract["last_price"]),
             is_entry=True,
+            direction=candidate.get("option_type"),
         )
         return order_id, filled_quantity
 
@@ -713,7 +762,8 @@ class CodespaceSelfImprovingRobot:
                 name, contract, self.kite.TRANSACTION_TYPE_BUY, candidate, quantity
             )
             print(
-                f"[ORDER] {name} BUY {contract['tradingsymbol']} "
+                f"[ORDER] {name} BUY {candidate['option_type']} "
+                f"{contract['tradingsymbol']} "
                 f"x{filled_quantity}; {lot_count}-lot {tier} "
                 f"(score={candidate['score']:.2f}); order {order_id}"
             )
@@ -1038,6 +1088,7 @@ class CodespaceSelfImprovingRobot:
                             if quantity > 0
                             else self.kite.TRANSACTION_TYPE_SELL
                         ),
+                        "direction": self.active_direction,
                         "entry_price": float(position.get("average_price") or 0.0),
                         "quantity": abs(quantity),
                     },
@@ -1202,32 +1253,39 @@ class CodespaceSelfImprovingRobot:
             candidates = []
             for name in self.indices:
                 try:
-                    candidate = self._analyze_index(name)
-                    if (
+                    analyzed = self._analyze_index(name)
+                    candidates.extend(
                         candidate
-                        and candidate["candle"] != self.last_order_candle.get(name)
-                    ):
-                        candidates.append(candidate)
+                        for candidate in analyzed
+                        if candidate["candle"] != self.last_order_candle.get(name)
+                    )
                 except Exception as exc:
                     print(f"⚠️ {name} scan failed: {exc}")
 
             setup_keys = {
-                (candidate["index"], candidate["mode"], candidate.get("option_type"))
+                f"{candidate['index']}_{candidate['option_type']}"
                 for candidate in candidates
             }
             self.confirmation_counts = {
-                key: self.confirmation_counts.get(key, 0) + 1
-                for key in setup_keys
+                f"{name}_{direction}": (
+                    self.confirmation_counts.get(f"{name}_{direction}", 0) + 1
+                    if f"{name}_{direction}" in setup_keys
+                    else 0
+                )
+                for name in self.indices
+                for direction in ("CE", "PE")
             }
             candidates.sort(key=lambda candidate: candidate["score"], reverse=True)
-            for candidate in candidates:
-                setup_key = (
-                    candidate["index"],
-                    candidate["mode"],
-                    candidate.get("option_type"),
-                )
+            for name in self.indices:
                 print(
-                    f"[SETUP] {candidate['index']} {candidate['mode']} "
+                    f"[CONFIRMATIONS] {name} "
+                    f"CE={self.confirmation_counts[f'{name}_CE']}/2 "
+                    f"PE={self.confirmation_counts[f'{name}_PE']}/2"
+                )
+            for candidate in candidates:
+                setup_key = f"{candidate['index']}_{candidate['option_type']}"
+                print(
+                    f"[SETUP] {candidate['index']} {candidate['option_type']} "
                     f"score={candidate['score']:.2f} "
                     f"confirmations={self.confirmation_counts[setup_key]}/2 "
                     f"RSI={candidate['rsi']:.1f} ADX={candidate['adx']:.1f} "
@@ -1249,13 +1307,8 @@ class CodespaceSelfImprovingRobot:
                     candidate
                     for candidate in candidates
                     if self.confirmation_counts[
-                        (
-                            candidate["index"],
-                            candidate["mode"],
-                            candidate.get("option_type"),
-                        )
-                    ]
-                    >= 2
+                        f"{candidate['index']}_{candidate['option_type']}"
+                    ] >= 2
                 ]
             if not eligible_candidates and scan_time >= warmup_end:
                 if candidates:
