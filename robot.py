@@ -38,15 +38,17 @@ class CodespaceSelfImprovingRobot:
         self.active_trade_target_pct = 0.0
         self.active_trade_stop_loss_pct = 0.0
         self.active_trade_peak_pct = 0.0
+        self.active_lot_count = 0
+        self.active_conviction_tier = None
         self.post_exit_cooldown_seconds = 180
         self.post_exit_cooldown_until = 0.0
-        self.minimum_daily_loss_buffer = 950.0
+        self.minimum_daily_loss_buffer = 1400.0
         self.confirmation_counts = {}
 
         self.start_capital = 200000.00
         self.capital = 200000.00
-        self.daily_target = 6000.00
-        self.daily_max_loss = 3500.00
+        self.daily_target = 10000.00
+        self.daily_max_loss = 5500.00
         self.trade_target_pct = 16.0
         self.trade_stop_loss_pct = 8.0
         self.session_pnl = self._recover_session_pnl()
@@ -403,6 +405,18 @@ class CodespaceSelfImprovingRobot:
                     "five_minute_ema20": five_minute_ema20,
                     "minute_close": minute["last_close"],
                     "minute_ema9": minute_ema9,
+                    "minute_ema_aligned": (
+                        minute["fast_ema"].iloc[-1] > minute["slow_ema"].iloc[-1]
+                        if option_type == "CE"
+                        else minute["fast_ema"].iloc[-1] < minute["slow_ema"].iloc[-1]
+                    ),
+                    "five_minute_ema_aligned": (
+                        five_minute["fast_ema"].iloc[-1]
+                        > five_minute["slow_ema"].iloc[-1]
+                        if option_type == "CE"
+                        else five_minute["fast_ema"].iloc[-1]
+                        < five_minute["slow_ema"].iloc[-1]
+                    ),
                     "trends_aligned": True,
                 }
             )
@@ -448,6 +462,8 @@ class CodespaceSelfImprovingRobot:
         gross_pnl=None,
         pct_return=None,
         direction=None,
+        lot_count=None,
+        conviction_tier=None,
     ):
         slippage_points = (
             fill_price - trigger_price
@@ -467,6 +483,8 @@ class CodespaceSelfImprovingRobot:
             "exit_reason",
             "gross_pnl",
             "pct_return",
+            "lot_count",
+            "conviction_tier",
         ]
         file_exists = os.path.exists(self.trade_audit_filename)
         if file_exists and os.path.getsize(self.trade_audit_filename) > 0:
@@ -520,6 +538,8 @@ class CodespaceSelfImprovingRobot:
                     "exit_reason": exit_reason,
                     "gross_pnl": "" if gross_pnl is None else f"{gross_pnl:.2f}",
                     "pct_return": "" if pct_return is None else f"{pct_return:+.2f}",
+                    "lot_count": "" if lot_count is None else lot_count,
+                    "conviction_tier": conviction_tier or "",
                 }
             )
 
@@ -534,6 +554,8 @@ class CodespaceSelfImprovingRobot:
         exit_reason="",
         fallback_entry=None,
         direction=None,
+        lot_count=None,
+        conviction_tier=None,
     ):
         order = self._order_details(order_id)
         if not order:
@@ -561,6 +583,8 @@ class CodespaceSelfImprovingRobot:
                     "direction": direction or "",
                     "entry_price": fill_price,
                     "quantity": quantity,
+                    "lot_count": lot_count or 1,
+                    "conviction_tier": conviction_tier or "TIER_1_STANDARD",
                 }
             if symbol != self.active_symbol:
                 self.active_trade_peak_pct = 0.0
@@ -570,6 +594,10 @@ class CodespaceSelfImprovingRobot:
             self.active_entry_price = active_entry["entry_price"]
             self.active_entry_side = active_entry["side"]
             self.active_direction = active_entry.get("direction") or direction
+            self.active_lot_count = active_entry.get("lot_count", lot_count or 1)
+            self.active_conviction_tier = active_entry.get(
+                "conviction_tier", conviction_tier or "TIER_1_STANDARD"
+            )
             self.active_trade_target_pct = self.trade_target_pct
             self.active_trade_stop_loss_pct = self.trade_stop_loss_pct
         else:
@@ -592,6 +620,20 @@ class CodespaceSelfImprovingRobot:
                 if gross_pnl is not None:
                     self.session_pnl += gross_pnl
                 direction = direction or entry.get("direction", "")
+                lot_count = (
+                    lot_count
+                    or entry.get("lot_count")
+                    or (self.active_lot_count if symbol == self.active_symbol else None)
+                )
+                conviction_tier = (
+                    conviction_tier
+                    or entry.get("conviction_tier")
+                    or (
+                        self.active_conviction_tier
+                        if symbol == self.active_symbol
+                        else None
+                    )
+                )
                 if symbol == self.active_symbol:
                     self.active_qty = max(0, self.active_qty - matched_quantity)
                     if self.active_qty == 0:
@@ -607,6 +649,8 @@ class CodespaceSelfImprovingRobot:
             gross_pnl=gross_pnl,
             pct_return=pct_return,
             direction=direction,
+            lot_count=lot_count,
+            conviction_tier=conviction_tier,
         )
         return quantity
 
@@ -625,6 +669,8 @@ class CodespaceSelfImprovingRobot:
         self.active_trade_target_pct = 0.0
         self.active_trade_stop_loss_pct = 0.0
         self.active_trade_peak_pct = 0.0
+        self.active_lot_count = 0
+        self.active_conviction_tier = None
         print("[POST-EXIT] Confirmations reset; 180-second entry cooldown started.")
 
     def _entry_is_allowed(self, candidate):
@@ -685,7 +731,14 @@ class CodespaceSelfImprovingRobot:
         return True
 
     def _submit_audited_entry(
-        self, index_name, contract, side, candidate, quantity=None
+        self,
+        index_name,
+        contract,
+        side,
+        candidate,
+        quantity=None,
+        lot_count=1,
+        conviction_tier="TIER_1_STANDARD",
     ):
         quantity = quantity or self.execution_quantities[index_name]
         if not self._entry_is_allowed(candidate):
@@ -708,6 +761,8 @@ class CodespaceSelfImprovingRobot:
             float(contract["last_price"]),
             is_entry=True,
             direction=candidate.get("option_type"),
+            lot_count=lot_count,
+            conviction_tier=conviction_tier,
         )
         return order_id, filled_quantity
 
@@ -725,21 +780,42 @@ class CodespaceSelfImprovingRobot:
 
     def _execution_profile(self, candidate):
         name = candidate["index"]
-        high_conviction = (
-            float(candidate["score"]) >= 6.0
-            and float(candidate.get("five_minute_adx", 0.0)) >= 32.0
+        score = float(candidate["score"])
+        adx = float(candidate.get("five_minute_adx", 0.0))
+        ultra_conviction = (
+            adx >= 36.0
+            and score >= 6.8
+            and candidate.get("minute_ema_aligned", False)
+            and candidate.get("five_minute_ema_aligned", False)
         )
-        lot_count = 2 if high_conviction else 1
-        quantity = self.execution_quantities[name] * lot_count
+        high_conviction = (
+            adx >= 30.0 and score >= 5.8
+        )
         risk_profiles = {
-            "NIFTY": {"standard": (18.0, 9.0), "high": (15.0, 7.0)},
-            "BANKNIFTY": {"standard": (20.0, 10.0), "high": (16.0, 7.5)},
-            "SENSEX": {"standard": (22.0, 12.0), "high": (18.0, 8.5)},
+            "NIFTY": {
+                "standard": (18.0, 9.0),
+                "high": (15.0, 7.0),
+                "ultra": (13.0, 5.5),
+            },
+            "BANKNIFTY": {
+                "standard": (20.0, 10.0),
+                "high": (16.0, 7.5),
+                "ultra": (14.0, 6.0),
+            },
+            "SENSEX": {
+                "standard": (22.0, 12.0),
+                "high": (18.0, 8.5),
+                "ultra": (15.0, 6.5),
+            },
         }
-        target, stop_loss = risk_profiles[name][
-            "high" if high_conviction else "standard"
-        ]
-        tier = "HIGH_CONVICTION" if high_conviction else "STANDARD"
+        if ultra_conviction:
+            tier, lot_count, profile = "TIER_3_ULTRA", 3, "ultra"
+        elif high_conviction:
+            tier, lot_count, profile = "TIER_2_HIGH", 2, "high"
+        else:
+            tier, lot_count, profile = "TIER_1_STANDARD", 1, "standard"
+        quantity = self.execution_quantities[name] * lot_count
+        target, stop_loss = risk_profiles[name][profile]
         return quantity, lot_count, target, stop_loss, tier
 
     def _execute_candidate(self, candidate):
@@ -759,7 +835,13 @@ class CodespaceSelfImprovingRobot:
             if not contract or contract["last_price"] <= 0:
                 return False
             order_id, filled_quantity = self._submit_audited_entry(
-                name, contract, self.kite.TRANSACTION_TYPE_BUY, candidate, quantity
+                name,
+                contract,
+                self.kite.TRANSACTION_TYPE_BUY,
+                candidate,
+                quantity,
+                lot_count,
+                tier,
             )
             print(
                 f"[ORDER] {name} BUY {candidate['option_type']} "
@@ -790,7 +872,13 @@ class CodespaceSelfImprovingRobot:
             return False
 
         protective_order, protective_filled = self._submit_audited_entry(
-            name, long_contract, self.kite.TRANSACTION_TYPE_BUY, candidate, quantity
+            name,
+            long_contract,
+            self.kite.TRANSACTION_TYPE_BUY,
+            candidate,
+            quantity,
+            lot_count,
+            tier,
         )
         if protective_filled < quantity:
             print(f"[SPREAD ABORTED] {name} protective leg was not confirmed filled.")
@@ -815,7 +903,13 @@ class CodespaceSelfImprovingRobot:
 
         try:
             short_order, short_filled = self._submit_audited_entry(
-                name, short_contract, self.kite.TRANSACTION_TYPE_SELL, candidate, quantity
+                name,
+                short_contract,
+                self.kite.TRANSACTION_TYPE_SELL,
+                candidate,
+                quantity,
+                lot_count,
+                tier,
             )
         except Exception:
             self._square_off_mis_positions("PER_TRADE_SL")
@@ -975,17 +1069,26 @@ class CodespaceSelfImprovingRobot:
             self.active_trade_peak_pct = max(
                 self.active_trade_peak_pct, pct_change
             )
-            if self.active_trade_peak_pct >= 13.0:
-                active_stop_floor = 7.0
-                profit_lock_reason = "PROFIT_LOCK_TRAIL"
+            if self.active_trade_peak_pct >= 14.0:
+                active_stop_floor = 9.5
+                profit_lock_reason = "PROFIT_LOCK_S4"
+            elif self.active_trade_peak_pct >= 11.0:
+                active_stop_floor = 6.5
+                profit_lock_reason = "PROFIT_LOCK_S3"
             elif self.active_trade_peak_pct >= 8.0:
-                active_stop_floor = 1.5
-                profit_lock_reason = "PROFIT_LOCK_BE"
+                active_stop_floor = 3.5
+                profit_lock_reason = "PROFIT_LOCK_S2"
+            elif self.active_trade_peak_pct >= 5.5:
+                active_stop_floor = 1.0
+                profit_lock_reason = "PROFIT_LOCK_S1"
             else:
                 active_stop_floor = -self.active_trade_stop_loss_pct
                 profit_lock_reason = None
             print(
-                f"[ACTIVE TRADE] {pct_change:+.1f}% / ₹{trade_pnl:+,.2f} | "
+                f"[ACTIVE TRADE] {self.active_lot_count}-lot "
+                f"{self.active_conviction_tier or 'TIER_1_STANDARD'} | "
+                f"{pct_change:+.1f}% / peak {self.active_trade_peak_pct:+.1f}% "
+                f"/ ₹{trade_pnl:+,.2f} | "
                 f"SL Floor: {active_stop_floor:+.1f}% | "
                 f"Session P&L: ₹{daily_pnl:,.2f}"
             )
