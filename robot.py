@@ -348,18 +348,19 @@ class CodespaceSelfImprovingRobot:
         five_minute_close = five_minute["last_close"]
         five_minute_ema20 = float(five_minute["ema_20"].iloc[-1])
         minute_ema9 = float(minute["fast_ema"].iloc[-1])
+        minute_ema21 = float(minute["slow_ema"].iloc[-1])
         trend_filters = {
             "CE": (
                 five_minute_close > five_minute_ema20
-                and five_minute["adx"] >= 25.0
-                and 45.0 <= current_rsi <= 56.0
-                and minute["last_close"] > minute_ema9
+                and five_minute["adx"] >= 20.0
+                and 48.0 <= current_rsi <= 72.0
+                and minute["last_close"] > minute_ema9 > minute_ema21
             ),
             "PE": (
                 five_minute_close < five_minute_ema20
-                and five_minute["adx"] >= 25.0
-                and 44.0 <= current_rsi <= 55.0
-                and minute["last_close"] < minute_ema9
+                and five_minute["adx"] >= 20.0
+                and 28.0 <= current_rsi <= 52.0
+                and minute["last_close"] < minute_ema9 < minute_ema21
             ),
         }
         if not any(trend_filters.values()):
