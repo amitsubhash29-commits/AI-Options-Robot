@@ -684,37 +684,25 @@ class CodespaceSelfImprovingRobot:
         if direction == "PE":
             trend_confirmed = (
                 five_minute_close < five_minute_ema20
-                and float(candidate.get("five_minute_adx", 0.0)) >= 25.0
-                and 44.0 <= rsi <= 55.0
+                and float(candidate.get("five_minute_adx", 0.0)) >= 20.0
+                and 28.0 <= rsi <= 52.0
                 and minute_close < minute_ema9
             )
             required_filter = (
-                "5m close < EMA20, 5m ADX >= 25, "
-                "1m RSI 44-55, and 1m close < EMA9"
+                "5m close < EMA20, 5m ADX >= 20, "
+                "1m RSI 28-52, and 1m close < EMA9"
             )
         else:
-     if option_type == "CE":
-                trend_confirmed = (
-                    five_minute_close > five_minute_ema20
-                    and float(candidate.get("five_minute_adx", 0.0)) >= 20.0
-                    and 48.0 <= rsi <= 72.0
-                    and minute_close > minute_ema9
-                )
-                required_filter = (
-                    "5m close > EMA20, 5m ADX >= 20, "
-                    "1m RSI 48-72, and 1m close > EMA9"
-                )
-            else:
-                trend_confirmed = (
-                    five_minute_close < five_minute_ema20
-                    and float(candidate.get("five_minute_adx", 0.0)) >= 20.0
-                    and 28.0 <= rsi <= 52.0
-                    and minute_close < minute_ema9
-                )
-                required_filter = (
-                    "5m close < EMA20, 5m ADX >= 20, "
-                    "1m RSI 28-52, and 1m close < EMA9"
-                )
+            trend_confirmed = (
+                five_minute_close > five_minute_ema20
+                and float(candidate.get("five_minute_adx", 0.0)) >= 20.0
+                and 48.0 <= rsi <= 72.0
+                and minute_close > minute_ema9
+            )
+            required_filter = (
+                "5m close > EMA20, 5m ADX >= 20, "
+                "1m RSI 48-72, and 1m close > EMA9"
+            )
         if not trend_confirmed:
             print(
                 "[SKIP] Trend-pullback filter failed "
