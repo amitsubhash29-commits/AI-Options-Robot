@@ -23,11 +23,30 @@ class KiteReadError(RuntimeError):
 
 
 class CodespaceSelfImprovingRobot:
+    RISK_PROFILES = {
+        "NIFTY": {
+            "standard": (18.0, 9.0),
+            "high": (15.0, 7.0),
+            "ultra": (13.0, 5.5),
+        },
+        "BANKNIFTY": {
+            "standard": (20.0, 10.0),
+            "high": (16.0, 7.5),
+            "ultra": (14.0, 6.0),
+        },
+        "SENSEX": {
+            "standard": (22.0, 12.0),
+            "high": (18.0, 8.5),
+            "ultra": (15.0, 6.5),
+        },
+    }
+
     def __init__(self):
         self.API_KEY = os.environ.get("KITE_API_KEY")
         self.API_SECRET = os.environ.get("KITE_API_SECRET")
         self.ACCESS_TOKEN = os.getenv("KITE_ACCESS_TOKEN", "")
         self.trade_audit_filename = "trade_audit_log.csv"
+        self.active_trade_state_filename = "active_trade_state.json"
         self.open_trade_audit = {}
         self._entry_in_progress = False
         self.active_symbol = None
@@ -52,12 +71,6 @@ class CodespaceSelfImprovingRobot:
         self.trade_target_pct = 16.0
         self.trade_stop_loss_pct = 8.0
         self.session_pnl = self._recover_session_pnl()
-        if (
-            self.session_pnl >= self.daily_target
-            or self.session_pnl <= -self.daily_max_loss
-        ):
-            print(f"[DAILY LIMIT REACHED] Session P&L: ₹{self.session_pnl:,.2f}")
-            raise SystemExit(0)
 
         self.kite = KiteConnect(api_key=self.API_KEY, timeout=20)
         self._authenticate()
@@ -99,6 +112,7 @@ class CodespaceSelfImprovingRobot:
         
         # Initialize self-learning loop from yesterday's history
         self.run_self_analysis()
+        self._recover_open_positions()
 
     def _recover_session_pnl(self):
         if not os.path.exists(self.trade_audit_filename):
@@ -118,6 +132,254 @@ class CodespaceSelfImprovingRobot:
                 if isfinite(gross_pnl):
                     session_pnl += gross_pnl
         return session_pnl
+
+    def _recover_open_trade_audit(self):
+        if not os.path.exists(self.trade_audit_filename):
+            return {}
+
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        open_trades = {}
+        with open(self.trade_audit_filename, "r", newline="") as audit_file:
+            for line_number, row in enumerate(csv.DictReader(audit_file), start=2):
+                timestamp = row.get("timestamp_ist", "")
+                if not timestamp or timestamp[:10] != today:
+                    continue
+                symbol = (row.get("symbol") or "").strip()
+                side = (row.get("side") or "").strip().upper()
+                try:
+                    quantity = int(row.get("qty", ""))
+                    fill_price = float(row.get("average_fill_price", ""))
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Invalid trade audit quantity or fill price on line {line_number}."
+                    ) from exc
+                if (
+                    not symbol
+                    or side not in ("BUY", "SELL")
+                    or quantity <= 0
+                    or fill_price <= 0
+                ):
+                    raise RuntimeError(
+                        f"Invalid trade audit position data on line {line_number}."
+                    )
+
+                remaining = quantity
+                current = open_trades.get(symbol)
+                while current and current["side"] != side and remaining:
+                    matched = min(current["quantity"], remaining)
+                    current["quantity"] -= matched
+                    remaining -= matched
+                    if current["quantity"] == 0:
+                        del open_trades[symbol]
+                        current = None
+                if remaining:
+                    current = open_trades.get(symbol)
+                    if current:
+                        combined = current["quantity"] + remaining
+                        current["entry_price"] = (
+                            current["entry_price"] * current["quantity"]
+                            + fill_price * remaining
+                        ) / combined
+                        current["quantity"] = combined
+                    else:
+                        open_trades[symbol] = {
+                            "side": side,
+                            "direction": (row.get("direction") or "").strip(),
+                            "entry_price": fill_price,
+                            "quantity": remaining,
+                            "lot_count": int(row.get("lot_count") or 1),
+                            "conviction_tier": (
+                                row.get("conviction_tier") or "TIER_1_STANDARD"
+                            ).strip(),
+                        }
+        return open_trades
+
+    def _profile_for_tier(self, index_name, conviction_tier):
+        profile = {
+            "TIER_1_STANDARD": "standard",
+            "TIER_2_HIGH": "high",
+            "TIER_3_ULTRA": "ultra",
+        }.get(conviction_tier, "standard")
+        try:
+            return self.RISK_PROFILES[index_name][profile]
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Cannot restore risk profile for index {index_name}."
+            ) from exc
+
+    def _persist_active_trade_state(self):
+        if not self.active_symbol or self.active_qty <= 0:
+            try:
+                os.unlink(self.active_trade_state_filename)
+            except FileNotFoundError:
+                pass
+            return
+
+        state = {
+            "date": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(),
+            "symbol": self.active_symbol,
+            "quantity": self.active_qty,
+            "entry_price": self.active_entry_price,
+            "entry_side": self.active_entry_side,
+            "direction": self.active_direction,
+            "lot_count": self.active_lot_count,
+            "conviction_tier": self.active_conviction_tier,
+            "target_pct": self.active_trade_target_pct,
+            "stop_loss_pct": self.active_trade_stop_loss_pct,
+            "peak_pct": self.active_trade_peak_pct,
+        }
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                dir=Path(self.active_trade_state_filename).parent,
+                delete=False,
+            ) as temp_file:
+                temp_name = temp_file.name
+                json.dump(state, temp_file)
+            os.replace(temp_name, self.active_trade_state_filename)
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+
+    def _recover_open_positions(self):
+        audit_trades = self._recover_open_trade_audit()
+        positions = self._kite_read("positions")
+        open_mis = [
+            position
+            for position in positions.get("net", [])
+            if position.get("product") == self.kite.PRODUCT_MIS
+            and int(position.get("quantity") or 0) != 0
+        ]
+        broker_by_symbol = {
+            position["tradingsymbol"]: position for position in open_mis
+        }
+
+        if len(audit_trades) > 1:
+            symbols = ", ".join(sorted(audit_trades))
+            raise RuntimeError(
+                "Multiple unmatched audited positions are open; this bot can "
+                f"only safely manage one active position: {symbols}."
+            )
+        for symbol, entry in audit_trades.items():
+            position = broker_by_symbol.pop(symbol, None)
+            if not position:
+                raise RuntimeError(
+                    f"Trade audit shows {symbol} open, but Kite has no matching MIS position."
+                )
+            quantity = int(position.get("quantity") or 0)
+            expected_sign = 1 if entry["side"] == "BUY" else -1
+            if quantity * expected_sign <= 0 or abs(quantity) != entry["quantity"]:
+                raise RuntimeError(
+                    f"Trade audit and Kite quantity/side disagree for {symbol}; "
+                    "refusing to start with an unreconciled position."
+                )
+
+        if broker_by_symbol:
+            symbols = ", ".join(sorted(broker_by_symbol))
+            raise RuntimeError(
+                "Open MIS positions have no matching unmatched entries in "
+                f"today's trade audit ({symbols}); refusing to start."
+            )
+
+        if not audit_trades:
+            try:
+                os.unlink(self.active_trade_state_filename)
+            except FileNotFoundError:
+                pass
+            return
+
+        symbol, entry = next(iter(audit_trades.items()))
+        index_name = next(
+            (
+                name
+                for name, config in self.indices.items()
+                if symbol.startswith(config["contract_name"])
+            ),
+            None,
+        )
+        if index_name is None:
+            raise RuntimeError(
+                f"Cannot identify the index for open option position {symbol}."
+            )
+        target_pct, stop_loss_pct = self._profile_for_tier(
+            index_name, entry["conviction_tier"]
+        )
+        peak_pct = 0.0
+        if os.path.exists(self.active_trade_state_filename):
+            try:
+                with open(self.active_trade_state_filename, "r") as state_file:
+                    state = json.load(state_file)
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    "Could not read persisted active trade state."
+                ) from exc
+            if not isinstance(state, dict):
+                raise RuntimeError("Persisted active trade state is not an object.")
+            today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+            if state.get("date") == today and state.get("symbol") == symbol:
+                try:
+                    state_entry_price = float(state["entry_price"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Persisted trade state is invalid for {symbol}."
+                    ) from exc
+                if (
+                    state.get("quantity") != entry["quantity"]
+                    or state.get("entry_side") != entry["side"]
+                    or abs(state_entry_price - entry["entry_price"]) > 0.01
+                ):
+                    raise RuntimeError(
+                        f"Persisted trade state disagrees with the audit for {symbol}."
+                    )
+                try:
+                    target_pct = float(state["target_pct"])
+                    stop_loss_pct = float(state["stop_loss_pct"])
+                    peak_pct = float(state["peak_pct"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Persisted risk state is invalid for {symbol}."
+                    ) from exc
+                if (
+                    not all(
+                        isfinite(value)
+                        for value in (target_pct, stop_loss_pct, peak_pct)
+                    )
+                    or target_pct <= 0
+                    or stop_loss_pct <= 0
+                    or peak_pct < 0
+                ):
+                    raise RuntimeError(
+                        f"Persisted risk state is invalid for {symbol}."
+                    )
+
+        direction = entry["direction"]
+        if direction not in ("CE", "PE"):
+            direction = "CE" if symbol.endswith("CE") else "PE" if symbol.endswith("PE") else ""
+        if not direction:
+            raise RuntimeError(
+                f"Cannot determine the option direction for open position {symbol}."
+            )
+        tier = entry["conviction_tier"]
+        self.open_trade_audit = audit_trades
+        self.active_symbol = symbol
+        self.active_qty = entry["quantity"]
+        self.active_entry_price = entry["entry_price"]
+        self.active_entry_side = entry["side"]
+        self.active_direction = direction
+        self.active_lot_count = entry["lot_count"]
+        self.active_conviction_tier = tier
+        self.active_trade_target_pct = target_pct
+        self.active_trade_stop_loss_pct = stop_loss_pct
+        self.active_trade_peak_pct = peak_pct
+        self.trade_target_pct = target_pct
+        self.trade_stop_loss_pct = stop_loss_pct
+        self._persist_active_trade_state()
+        print(
+            f"[RECOVERY] Restored {symbol} {self.active_entry_side} "
+            f"x{self.active_qty}; {self.active_lot_count}-lot {tier}, "
+            f"peak {self.active_trade_peak_pct:.1f}%."
+        )
 
     def _authenticate(self):
         if self.API_KEY == "YOUR_API_KEY" or not self.API_KEY:
@@ -653,6 +915,7 @@ class CodespaceSelfImprovingRobot:
             lot_count=lot_count,
             conviction_tier=conviction_tier,
         )
+        self._persist_active_trade_state()
         return quantity
 
     def _reset_after_active_exit(self, symbol=None):
@@ -792,23 +1055,6 @@ class CodespaceSelfImprovingRobot:
         high_conviction = (
             adx >= 30.0 and score >= 5.8
         )
-        risk_profiles = {
-            "NIFTY": {
-                "standard": (18.0, 9.0),
-                "high": (15.0, 7.0),
-                "ultra": (13.0, 5.5),
-            },
-            "BANKNIFTY": {
-                "standard": (20.0, 10.0),
-                "high": (16.0, 7.5),
-                "ultra": (14.0, 6.0),
-            },
-            "SENSEX": {
-                "standard": (22.0, 12.0),
-                "high": (18.0, 8.5),
-                "ultra": (15.0, 6.5),
-            },
-        }
         if ultra_conviction:
             tier, lot_count, profile = "TIER_3_ULTRA", 3, "ultra"
         elif high_conviction:
@@ -816,10 +1062,16 @@ class CodespaceSelfImprovingRobot:
         else:
             tier, lot_count, profile = "TIER_1_STANDARD", 1, "standard"
         quantity = self.execution_quantities[name] * lot_count
-        target, stop_loss = risk_profiles[name][profile]
+        target, stop_loss = self.RISK_PROFILES[name][profile]
         return quantity, lot_count, target, stop_loss, tier
 
     def _execute_candidate(self, candidate):
+        if candidate.get("mode") != "LONG":
+            print(
+                f"[SKIP] Unsupported strategy mode {candidate.get('mode')!r}; "
+                "only LONG option entries are enabled."
+            )
+            return False
         if not self._entry_is_allowed(candidate):
             return False
         name = candidate["index"]
@@ -830,101 +1082,26 @@ class CodespaceSelfImprovingRobot:
         self.trade_target_pct = target
         self.trade_stop_loss_pct = stop_loss
 
-        if candidate["mode"] == "LONG":
-            atm = round(candidate["spot"] / self.indices[name]["strike_step"]) * self.indices[name]["strike_step"]
-            contract = self._find_contract(chain, candidate["option_type"], atm)
-            if not contract or contract["last_price"] <= 0:
-                return False
-            order_id, filled_quantity = self._submit_audited_entry(
-                name,
-                contract,
-                self.kite.TRANSACTION_TYPE_BUY,
-                candidate,
-                quantity,
-                lot_count,
-                tier,
-            )
-            print(
-                f"[ORDER] {name} BUY {candidate['option_type']} "
-                f"{contract['tradingsymbol']} "
-                f"x{filled_quantity}; {lot_count}-lot {tier} "
-                f"(score={candidate['score']:.2f}); order {order_id}"
-            )
-            return filled_quantity > 0
-
-        if candidate["mode"] == "PUT_CREDIT":
-            short_contract = chain["support"]
-            if not short_contract:
-                return False
-            long_strike = short_contract["strike"] - self.indices[name]["strike_step"]
-            option_type = "PE"
-        else:
-            short_contract = chain["resistance"]
-            if not short_contract:
-                return False
-            long_strike = short_contract["strike"] + self.indices[name]["strike_step"]
-            option_type = "CE"
-        long_contract = self._find_contract(chain, option_type, long_strike)
-        if (
-            not short_contract
-            or not long_contract
-            or short_contract["last_price"] <= long_contract["last_price"]
-        ):
+        atm = round(candidate["spot"] / self.indices[name]["strike_step"]) * self.indices[name]["strike_step"]
+        contract = self._find_contract(chain, candidate["option_type"], atm)
+        if not contract or contract["last_price"] <= 0:
             return False
-
-        protective_order, protective_filled = self._submit_audited_entry(
+        order_id, filled_quantity = self._submit_audited_entry(
             name,
-            long_contract,
+            contract,
             self.kite.TRANSACTION_TYPE_BUY,
             candidate,
             quantity,
             lot_count,
             tier,
         )
-        if protective_filled < quantity:
-            print(f"[SPREAD ABORTED] {name} protective leg was not confirmed filled.")
-            if protective_filled:
-                self._square_off_mis_positions("PER_TRADE_SL")
-            return False
-
-        try:
-            daily_pnl = self._get_session_pnl()
-        except Exception as exc:
-            try:
-                self._square_off_mis_positions("PER_TRADE_SL")
-            except Exception as cleanup_exc:
-                raise RuntimeError(
-                    "Could not verify session P&L or close the protective spread leg."
-                ) from cleanup_exc
-            raise KiteReadError(
-                "Could not verify session P&L; protective spread leg was closed."
-            ) from exc
-        if self._check_circuit_breaker(daily_pnl):
-            return False
-
-        try:
-            short_order, short_filled = self._submit_audited_entry(
-                name,
-                short_contract,
-                self.kite.TRANSACTION_TYPE_SELL,
-                candidate,
-                quantity,
-                lot_count,
-                tier,
-            )
-        except Exception:
-            self._square_off_mis_positions("PER_TRADE_SL")
-            raise
-        if short_filled < quantity:
-            print(f"[SPREAD ABORTED] {name} short leg was not confirmed filled.")
-            self._square_off_mis_positions("PER_TRADE_SL")
-            return False
         print(
-            f"[SPREAD] {name} {candidate['mode']} x{quantity}; "
-            f"{lot_count}-lot {tier} (score={candidate['score']:.2f}); "
-            f"protective order {protective_order}, short order {short_order}"
+            f"[ORDER] {name} BUY {candidate['option_type']} "
+            f"{contract['tradingsymbol']} "
+            f"x{filled_quantity}; {lot_count}-lot {tier} "
+            f"(score={candidate['score']:.2f}); order {order_id}"
         )
-        return True
+        return filled_quantity > 0
 
     @staticmethod
     def _position_pnl(position):
@@ -1019,15 +1196,12 @@ class CodespaceSelfImprovingRobot:
         return open_positions, live_prices, self.session_pnl + trade_pnl, trade_pnl
 
     def _get_open_bot_positions(self):
-        if not self.active_symbol or self.active_qty <= 0:
-            return []
         positions = self._kite_read("positions")
         return [
             position
             for position in positions.get("net", [])
             if int(position.get("quantity") or 0) != 0
             and position.get("product") == self.kite.PRODUCT_MIS
-            and position.get("tradingsymbol") == self.active_symbol
         ]
 
     def _manage_active_trade(self, ist=None):
@@ -1067,9 +1241,10 @@ class CodespaceSelfImprovingRobot:
             if self.active_entry_side == self.kite.TRANSACTION_TYPE_SELL:
                 price_change = -price_change
             pct_change = price_change / self.active_entry_price * 100
-            self.active_trade_peak_pct = max(
-                self.active_trade_peak_pct, pct_change
-            )
+            previous_peak_pct = self.active_trade_peak_pct
+            self.active_trade_peak_pct = max(previous_peak_pct, pct_change)
+            if self.active_trade_peak_pct > previous_peak_pct:
+                self._persist_active_trade_state()
             if self.active_trade_peak_pct >= 14.0:
                 active_stop_floor = 9.5
                 profit_lock_reason = "PROFIT_LOCK_S4"
@@ -1121,8 +1296,11 @@ class CodespaceSelfImprovingRobot:
         self, exit_reason="EOD_SQUARE_OFF", live_prices=None
     ):
         live_prices = live_prices or {}
-        if not self.active_symbol or self.active_qty <= 0:
-            print("[SQUARE-OFF] No active bot position to close.")
+        tracked_symbols = set(self.open_trade_audit)
+        if self.active_symbol and self.active_qty > 0:
+            tracked_symbols.add(self.active_symbol)
+        if not tracked_symbols:
+            print("[SQUARE-OFF] No tracked bot position to close.")
             return
 
         positions = self._kite_read("positions")
@@ -1131,7 +1309,7 @@ class CodespaceSelfImprovingRobot:
             for position in positions.get("net", [])
             if position.get("product") == self.kite.PRODUCT_MIS
             and int(position.get("quantity") or 0) != 0
-            and position.get("tradingsymbol") == self.active_symbol
+            and position.get("tradingsymbol") in tracked_symbols
         ]
         if not open_positions:
             print("[SQUARE-OFF] No open MIS net positions.")
@@ -1139,18 +1317,30 @@ class CodespaceSelfImprovingRobot:
 
         failures = []
         for position in open_positions:
+            symbol = position["tradingsymbol"]
             position_quantity = int(position["quantity"])
+            entry = self.open_trade_audit.get(symbol)
+            if entry is None and symbol == self.active_symbol:
+                entry = {
+                    "side": self.active_entry_side,
+                    "direction": self.active_direction,
+                    "entry_price": self.active_entry_price,
+                    "quantity": self.active_qty,
+                }
+            if not entry:
+                failures.append(f"{symbol}: missing tracked entry details")
+                continue
             expected_sign = (
                 1
-                if self.active_entry_side == self.kite.TRANSACTION_TYPE_BUY
+                if entry["side"] == self.kite.TRANSACTION_TYPE_BUY
                 else -1
             )
             if position_quantity * expected_sign <= 0:
                 failures.append(
-                    f"{self.active_symbol}: net position does not match the active entry side"
+                    f"{symbol}: net position does not match the tracked entry side"
                 )
                 continue
-            quantity = min(self.active_qty, abs(position_quantity))
+            quantity = min(entry["quantity"], abs(position_quantity))
             transaction_type = (
                 self.kite.TRANSACTION_TYPE_SELL
                 if position_quantity > 0
@@ -1186,16 +1376,7 @@ class CodespaceSelfImprovingRobot:
                     trigger_price,
                     is_entry=False,
                     exit_reason=exit_reason,
-                    fallback_entry={
-                        "side": (
-                            self.kite.TRANSACTION_TYPE_BUY
-                            if quantity > 0
-                            else self.kite.TRANSACTION_TYPE_SELL
-                        ),
-                        "direction": self.active_direction,
-                        "entry_price": float(position.get("average_price") or 0.0),
-                        "quantity": abs(quantity),
-                    },
+                    fallback_entry=entry,
                 )
                 if filled_quantity == 0:
                     raise RuntimeError(
@@ -1441,7 +1622,7 @@ class CodespaceSelfImprovingRobot:
                     print(f"⚠️ Could not verify open bot positions; retrying next cycle: {exc}")
                     break
                 if open_positions:
-                    print("[TRADE SKIPPED] An existing bot MIS position is still open.")
+                    print("[TRADE SKIPPED] An open MIS position is still present.")
                     break
 
                 try:
