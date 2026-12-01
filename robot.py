@@ -668,6 +668,7 @@ class CodespaceSelfImprovingRobot:
                     "five_minute_ema20": five_minute_ema20,
                     "minute_close": minute["last_close"],
                     "minute_ema9": minute_ema9,
+                    "minute_ema21": minute_ema21,
                     "minute_ema_aligned": (
                         minute["fast_ema"].iloc[-1] > minute["slow_ema"].iloc[-1]
                         if option_type == "CE"
@@ -943,28 +944,29 @@ class CodespaceSelfImprovingRobot:
         five_minute_ema20 = float(candidate.get("five_minute_ema20", float("inf")))
         minute_close = float(candidate.get("minute_close", 0.0))
         minute_ema9 = float(candidate.get("minute_ema9", float("inf")))
+        minute_ema21 = float(candidate.get("minute_ema21", float("nan")))
         rsi = float(candidate.get("rsi", float("inf")))
         if direction == "PE":
             trend_confirmed = (
                 five_minute_close < five_minute_ema20
                 and float(candidate.get("five_minute_adx", 0.0)) >= 20.0
                 and 28.0 <= rsi <= 52.0
-                and minute_close < minute_ema9
+                and minute_close < minute_ema9 < minute_ema21
             )
             required_filter = (
                 "5m close < EMA20, 5m ADX >= 20, "
-                "1m RSI 28-52, and 1m close < EMA9"
+                "1m RSI 28-52, and 1m close < EMA9 < EMA21"
             )
         else:
             trend_confirmed = (
                 five_minute_close > five_minute_ema20
                 and float(candidate.get("five_minute_adx", 0.0)) >= 20.0
                 and 48.0 <= rsi <= 72.0
-                and minute_close > minute_ema9
+                and minute_close > minute_ema9 > minute_ema21
             )
             required_filter = (
                 "5m close > EMA20, 5m ADX >= 20, "
-                "1m RSI 48-72, and 1m close > EMA9"
+                "1m RSI 48-72, and 1m close > EMA9 > EMA21"
             )
         if not trend_confirmed:
             print(
