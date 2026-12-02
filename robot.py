@@ -42,14 +42,14 @@ class CodespaceSelfImprovingRobot:
         self.active_conviction_tier = None
         self.post_exit_cooldown_seconds = 180
         self.post_exit_cooldown_until = 0.0
-        self.minimum_daily_loss_buffer = 1400.0
+        self.minimum_daily_loss_buffer = 500.0
         self.confirmation_counts = {}
         self.confirmation_candles = {}
 
         self.start_capital = 200000.00
         self.capital = 200000.00
-        self.daily_target = 10000.00
-        self.daily_max_loss = 5500.00
+        self.daily_target = 3000.0
+        self.daily_max_loss = 2000.0
         self.trade_target_pct = 16.0
         self.trade_stop_loss_pct = 8.0
         self.session_pnl = self._recover_session_pnl()
@@ -793,7 +793,7 @@ class CodespaceSelfImprovingRobot:
         self.active_conviction_tier = None
         print("[POST-EXIT] Confirmations reset; 180-second entry cooldown started.")
 
-    def _entry_is_allowed(self, candidate):
+    def _entry_is_allowed(self, candidate, estimated_stop_loss=None):
         direction = candidate.get("option_type", "CE")
         trend_checks = self._momentum_filters(direction, candidate)
         if not all(trend_checks.values()):
@@ -819,9 +819,26 @@ class CodespaceSelfImprovingRobot:
             return False
 
         daily_pnl = self._get_session_pnl()
-        remaining_loss_room = daily_pnl + self.daily_max_loss
+        return self._daily_limits_allow_entry(daily_pnl, estimated_stop_loss)
+
+    def _daily_limits_allow_entry(self, daily_pnl, estimated_stop_loss=None):
+        if daily_pnl >= self.daily_target:
+            print("[SKIP] Daily profit target reached")
+            return False
+
+        remaining_loss_room = self.daily_max_loss + daily_pnl
         if remaining_loss_room < self.minimum_daily_loss_buffer:
             print("[SKIP] Insufficient daily risk buffer remaining")
+            return False
+        if (
+            estimated_stop_loss is not None
+            and estimated_stop_loss > remaining_loss_room
+        ):
+            print(
+                "[SKIP] Estimated one-lot stop risk "
+                f"₹{estimated_stop_loss:,.2f} exceeds remaining daily loss room "
+                f"₹{remaining_loss_room:,.2f}"
+            )
             return False
         return True
 
@@ -834,9 +851,10 @@ class CodespaceSelfImprovingRobot:
         quantity=None,
         lot_count=1,
         conviction_tier="TIER_1_STANDARD",
+        estimated_stop_loss=None,
     ):
         quantity = quantity or self.execution_quantities[index_name]
-        if not self._entry_is_allowed(candidate):
+        if not self._entry_is_allowed(candidate, estimated_stop_loss):
             return None, 0
         order_id = self._place_option_order(
             index_name, contract, side, quantity=quantity
@@ -904,11 +922,12 @@ class CodespaceSelfImprovingRobot:
             },
         }
         if ultra_conviction:
-            tier, lot_count, profile = "TIER_3_ULTRA", 3, "ultra"
+            tier, profile = "TIER_3_ULTRA", "ultra"
         elif high_conviction:
-            tier, lot_count, profile = "TIER_2_HIGH", 2, "high"
+            tier, profile = "TIER_2_HIGH", "high"
         else:
-            tier, lot_count, profile = "TIER_1_STANDARD", 1, "standard"
+            tier, profile = "TIER_1_STANDARD", "standard"
+        lot_count = 1
         quantity = self.execution_quantities[name] * lot_count
         target, stop_loss = risk_profiles[name][profile]
         return quantity, lot_count, target, stop_loss, tier
@@ -937,6 +956,12 @@ class CodespaceSelfImprovingRobot:
                 quantity,
                 lot_count,
                 tier,
+                estimated_stop_loss=(
+                    float(contract["last_price"])
+                    * quantity
+                    * stop_loss
+                    / 100.0
+                ),
             )
             print(
                 f"[ORDER] {name} BUY {candidate['option_type']} "

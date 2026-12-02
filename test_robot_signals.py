@@ -106,5 +106,63 @@ class MomentumFilterTests(unittest.TestCase):
         self.assertEqual({}, candles)
 
 
+class TrialRiskTests(unittest.TestCase):
+    def setUp(self):
+        self.robot = object.__new__(CodespaceSelfImprovingRobot)
+        self.robot.execution_quantities = {
+            "NIFTY": 65,
+            "BANKNIFTY": 30,
+            "SENSEX": 20,
+        }
+        self.robot.daily_target = 3000.0
+        self.robot.daily_max_loss = 2000.0
+        self.robot.minimum_daily_loss_buffer = 500.0
+
+    def test_all_conviction_tiers_are_limited_to_one_lot(self):
+        candidates = [
+            (
+                {"index": "BANKNIFTY", "score": 5.0, "five_minute_adx": 20.0},
+                "TIER_1_STANDARD",
+            ),
+            (
+                {"index": "BANKNIFTY", "score": 5.8, "five_minute_adx": 30.0},
+                "TIER_2_HIGH",
+            ),
+            (
+                {
+                    "index": "BANKNIFTY",
+                    "score": 6.8,
+                    "five_minute_adx": 36.0,
+                    "minute_ema_aligned": True,
+                    "five_minute_ema_aligned": True,
+                },
+                "TIER_3_ULTRA",
+            ),
+        ]
+
+        for candidate, expected_tier in candidates:
+            with self.subTest(tier=expected_tier):
+                quantity, lot_count, _, _, tier = self.robot._execution_profile(
+                    candidate
+                )
+                self.assertEqual(1, lot_count)
+                self.assertEqual(30, quantity)
+                self.assertEqual(expected_tier, tier)
+
+    def test_daily_profit_target_blocks_new_entries(self):
+        self.assertFalse(self.robot._daily_limits_allow_entry(3000.0))
+
+    def test_stop_risk_over_remaining_daily_loss_room_is_rejected(self):
+        self.assertFalse(
+            self.robot._daily_limits_allow_entry(-1000.0, estimated_stop_loss=1000.01)
+        )
+        self.assertTrue(
+            self.robot._daily_limits_allow_entry(-1000.0, estimated_stop_loss=1000.0)
+        )
+
+    def test_minimum_loss_buffer_blocks_entries_near_daily_limit(self):
+        self.assertFalse(self.robot._daily_limits_allow_entry(-1501.0))
+
+
 if __name__ == "__main__":
     unittest.main()
