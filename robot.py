@@ -44,6 +44,7 @@ class CodespaceSelfImprovingRobot:
         self.post_exit_cooldown_until = 0.0
         self.minimum_daily_loss_buffer = 1400.0
         self.confirmation_counts = {}
+        self.confirmation_candles = {}
 
         self.start_capital = 200000.00
         self.capital = 200000.00
@@ -301,6 +302,10 @@ class CodespaceSelfImprovingRobot:
             "slow_ema": slow_ema,
             "ema_20": ema_20,
             "trend_ema": trend_ema,
+            "fast_ema_value": float(fast_ema.iloc[-1]),
+            "slow_ema_value": float(slow_ema.iloc[-1]),
+            "ema20_value": float(ema_20.iloc[-1]),
+            "ema50_value": float(trend_ema.iloc[-1]),
             "bullish_cross": (
                 fast_ema.iloc[-2] <= slow_ema.iloc[-2]
                 and fast_ema.iloc[-1] > slow_ema.iloc[-1]
@@ -314,7 +319,96 @@ class CodespaceSelfImprovingRobot:
             "atr": float(atr.iloc[-1]),
             "atr_percent": float(atr.iloc[-1]) / float(close.iloc[-1]),
             "last_close": float(close.iloc[-1]),
+            "previous_close": float(close.iloc[-2]),
         }
+
+    @staticmethod
+    def _momentum_filters(direction, metrics):
+        values = {
+            key: float(metrics.get(key, float("nan")))
+            for key in (
+                "fifteen_minute_close",
+                "fifteen_minute_ema20",
+                "fifteen_minute_ema50",
+                "fifteen_minute_adx",
+                "five_minute_close",
+                "five_minute_ema20",
+                "five_minute_fast_ema",
+                "five_minute_slow_ema",
+                "five_minute_adx",
+                "minute_close",
+                "previous_minute_close",
+                "minute_ema9",
+                "minute_fast_ema",
+                "minute_slow_ema",
+                "rsi",
+            )
+        }
+        if direction == "PE":
+            return {
+                "15m": (
+                    values["fifteen_minute_close"]
+                    < values["fifteen_minute_ema20"]
+                    < values["fifteen_minute_ema50"]
+                    and values["fifteen_minute_adx"] >= 20.0
+                ),
+                "5m": (
+                    values["five_minute_close"] < values["five_minute_ema20"]
+                    and values["five_minute_fast_ema"]
+                    < values["five_minute_slow_ema"]
+                    and values["five_minute_adx"] >= 25.0
+                ),
+                "1m": (
+                    values["minute_close"] < values["minute_ema9"]
+                    and values["minute_fast_ema"] < values["minute_slow_ema"]
+                    and values["rsi"] <= 50.0
+                    and values["minute_close"] < values["previous_minute_close"]
+                ),
+            }
+        return {
+            "15m": (
+                values["fifteen_minute_close"]
+                > values["fifteen_minute_ema20"]
+                > values["fifteen_minute_ema50"]
+                and values["fifteen_minute_adx"] >= 20.0
+            ),
+            "5m": (
+                values["five_minute_close"] > values["five_minute_ema20"]
+                and values["five_minute_fast_ema"]
+                > values["five_minute_slow_ema"]
+                and values["five_minute_adx"] >= 25.0
+            ),
+            "1m": (
+                values["minute_close"] > values["minute_ema9"]
+                and values["minute_fast_ema"] > values["minute_slow_ema"]
+                and values["rsi"] >= 50.0
+                and values["minute_close"] > values["previous_minute_close"]
+            ),
+        }
+
+    @staticmethod
+    def _advance_confirmation_counts(
+        indices, candidates, previous_counts, previous_candles
+    ):
+        setup_candles = {
+            f"{candidate['index']}_{candidate['option_type']}": candidate["candle"]
+            for candidate in candidates
+        }
+        counts = {}
+        candles = {}
+        for name in indices:
+            for direction in ("CE", "PE"):
+                setup_key = f"{name}_{direction}"
+                candle = setup_candles.get(setup_key)
+                if candle is None:
+                    counts[setup_key] = 0
+                    continue
+                count = previous_counts.get(setup_key, 0)
+                if candle != previous_candles.get(setup_key):
+                    count += 1
+                counts[setup_key] = count
+                candles[setup_key] = candle
+        return counts, candles
 
     def _analyze_index(self, name):
         config = self.indices[name]
@@ -323,12 +417,17 @@ class CodespaceSelfImprovingRobot:
         five_minute_candles = self._get_intraday_candles(
             name, "5minute", now_ist
         )
+        fifteen_minute_candles = self._get_intraday_candles(
+            name, "15minute", now_ist
+        )
         minute = self._calculate_indicators(minute_candles)
         five_minute = self._calculate_indicators(five_minute_candles)
-        if minute is None or five_minute is None:
+        fifteen_minute = self._calculate_indicators(fifteen_minute_candles)
+        if minute is None or five_minute is None or fifteen_minute is None:
             print(
                 f"[MARKET DATA] {name} waiting for 55 candles per timeframe "
-                f"(1m={len(minute_candles)}, 5m={len(five_minute_candles)})."
+                f"(1m={len(minute_candles)}, 5m={len(five_minute_candles)}, "
+                f"15m={len(fifteen_minute_candles)})."
             )
             return []
 
@@ -341,27 +440,51 @@ class CodespaceSelfImprovingRobot:
             f"1m RSI={minute['rsi']:.1f} ADX={minute['adx']:.1f} "
             f"ATR%={minute['atr_percent']:.3%} | "
             f"5m RSI={five_minute['rsi']:.1f} ADX={five_minute['adx']:.1f} "
-            f"ATR%={five_minute['atr_percent']:.3%} "
+            f"ATR%={five_minute['atr_percent']:.3%} | "
+            f"15m close={fifteen_minute['last_close']:.2f} "
+            f"EMA20={fifteen_minute['ema20_value']:.2f} "
+            f"EMA50={fifteen_minute['ema50_value']:.2f} "
+            f"ADX={fifteen_minute['adx']:.1f} "
             f"EMA-cross 1m={'up' if minute['bullish_cross'] else 'down' if minute['bearish_cross'] else 'none'} "
             f"5m={'up' if five_minute['bullish_cross'] else 'down' if five_minute['bearish_cross'] else 'none'}"
         )
-        five_minute_close = five_minute["last_close"]
-        five_minute_ema20 = float(five_minute["ema_20"].iloc[-1])
-        minute_ema9 = float(minute["fast_ema"].iloc[-1])
-        trend_filters = {
-            "CE": (
-                five_minute_close > five_minute_ema20
-                and five_minute["adx"] >= 25.0
-                and 45.0 <= current_rsi <= 56.0
-                and minute["last_close"] > minute_ema9
-            ),
-            "PE": (
-                five_minute_close < five_minute_ema20
-                and five_minute["adx"] >= 25.0
-                and 44.0 <= current_rsi <= 55.0
-                and minute["last_close"] < minute_ema9
-            ),
+        candidate_metrics = {
+            "fifteen_minute_close": fifteen_minute["last_close"],
+            "fifteen_minute_ema20": fifteen_minute["ema20_value"],
+            "fifteen_minute_ema50": fifteen_minute["ema50_value"],
+            "fifteen_minute_adx": fifteen_minute["adx"],
+            "five_minute_close": five_minute["last_close"],
+            "five_minute_ema20": five_minute["ema20_value"],
+            "five_minute_fast_ema": five_minute["fast_ema_value"],
+            "five_minute_slow_ema": five_minute["slow_ema_value"],
+            "five_minute_adx": five_minute["adx"],
+            "minute_close": minute["last_close"],
+            "previous_minute_close": minute["previous_close"],
+            "minute_ema9": minute["fast_ema_value"],
+            "minute_fast_ema": minute["fast_ema_value"],
+            "minute_slow_ema": minute["slow_ema_value"],
+            "rsi": current_rsi,
         }
+        trend_checks = {
+            direction: self._momentum_filters(direction, candidate_metrics)
+            for direction in ("CE", "PE")
+        }
+        trend_filters = {
+            direction: all(checks.values())
+            for direction, checks in trend_checks.items()
+        }
+        print(
+            f"[TREND FILTER] {name} "
+            + " ".join(
+                f"{direction}("
+                + ",".join(
+                    f"{timeframe}={'PASS' if passed else 'fail'}"
+                    for timeframe, passed in checks.items()
+                )
+                + ")"
+                for direction, checks in trend_checks.items()
+            )
+        )
         if not any(trend_filters.values()):
             return []
 
@@ -400,11 +523,7 @@ class CodespaceSelfImprovingRobot:
                     "rsi": current_rsi,
                     "adx": minute["adx"],
                     "atr_percent": atr_percent,
-                    "five_minute_adx": five_minute["adx"],
-                    "five_minute_close": five_minute_close,
-                    "five_minute_ema20": five_minute_ema20,
-                    "minute_close": minute["last_close"],
-                    "minute_ema9": minute_ema9,
+                    **candidate_metrics,
                     "minute_ema_aligned": (
                         minute["fast_ema"].iloc[-1] > minute["slow_ema"].iloc[-1]
                         if option_type == "CE"
@@ -658,6 +777,7 @@ class CodespaceSelfImprovingRobot:
         if symbol:
             self.open_trade_audit.pop(symbol, None)
         self.confirmation_counts.clear()
+        self.confirmation_candles.clear()
         self.post_exit_cooldown_until = (
             time.monotonic() + self.post_exit_cooldown_seconds
         )
@@ -675,37 +795,12 @@ class CodespaceSelfImprovingRobot:
 
     def _entry_is_allowed(self, candidate):
         direction = candidate.get("option_type", "CE")
-        five_minute_close = float(candidate.get("five_minute_close", 0.0))
-        five_minute_ema20 = float(candidate.get("five_minute_ema20", float("inf")))
-        minute_close = float(candidate.get("minute_close", 0.0))
-        minute_ema9 = float(candidate.get("minute_ema9", float("inf")))
-        rsi = float(candidate.get("rsi", float("inf")))
-        if direction == "PE":
-            trend_confirmed = (
-                five_minute_close < five_minute_ema20
-                and float(candidate.get("five_minute_adx", 0.0)) >= 25.0
-                and 44.0 <= rsi <= 55.0
-                and minute_close < minute_ema9
-            )
-            required_filter = (
-                "5m close < EMA20, 5m ADX >= 25, "
-                "1m RSI 44-55, and 1m close < EMA9"
-            )
-        else:
-            trend_confirmed = (
-                five_minute_close > five_minute_ema20
-                and float(candidate.get("five_minute_adx", 0.0)) >= 25.0
-                and 45.0 <= rsi <= 56.0
-                and minute_close > minute_ema9
-            )
-            required_filter = (
-                "5m close > EMA20, 5m ADX >= 25, "
-                "1m RSI 45-56, and 1m close > EMA9"
-            )
-        if not trend_confirmed:
+        trend_checks = self._momentum_filters(direction, candidate)
+        if not all(trend_checks.values()):
             print(
-                "[SKIP] Trend-pullback filter failed "
-                f"({required_filter} required)."
+                "[SKIP] Multi-timeframe momentum filter failed "
+                f"(15m={trend_checks['15m']}, 5m={trend_checks['5m']}, "
+                f"1m={trend_checks['1m']})."
             )
             return False
 
@@ -1348,6 +1443,7 @@ class CodespaceSelfImprovingRobot:
             )
             if midday_start <= scan_time < midday_end:
                 self.confirmation_counts.clear()
+                self.confirmation_candles.clear()
                 print("[MIDDAY CHOP] No new entries from 11:30 to 13:15 IST.")
                 if cycles is None or cycle < cycles:
                     time.sleep(poll_interval)
@@ -1365,19 +1461,15 @@ class CodespaceSelfImprovingRobot:
                 except Exception as exc:
                     print(f"⚠️ {name} scan failed: {exc}")
 
-            setup_keys = {
-                f"{candidate['index']}_{candidate['option_type']}"
-                for candidate in candidates
-            }
-            self.confirmation_counts = {
-                f"{name}_{direction}": (
-                    self.confirmation_counts.get(f"{name}_{direction}", 0) + 1
-                    if f"{name}_{direction}" in setup_keys
-                    else 0
-                )
-                for name in self.indices
-                for direction in ("CE", "PE")
-            }
+            (
+                self.confirmation_counts,
+                self.confirmation_candles,
+            ) = self._advance_confirmation_counts(
+                self.indices,
+                candidates,
+                self.confirmation_counts,
+                self.confirmation_candles,
+            )
             candidates.sort(key=lambda candidate: candidate["score"], reverse=True)
             for name in self.indices:
                 print(
@@ -1415,9 +1507,9 @@ class CodespaceSelfImprovingRobot:
                 ]
             if not eligible_candidates and scan_time >= warmup_end:
                 if candidates:
-                    print("Waiting for two consecutive confirmations.")
+                    print("Waiting for two distinct 1-minute candle confirmations.")
                 else:
-                    print("No qualified multi-index setup this cycle.")
+                    print("No qualified multi-timeframe momentum setup this cycle.")
 
             for candidate in eligible_candidates:
                 order_time = datetime.now(ist)
