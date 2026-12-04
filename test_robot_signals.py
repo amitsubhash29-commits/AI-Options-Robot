@@ -4,6 +4,35 @@ from robot import CodespaceSelfImprovingRobot
 
 
 class MomentumFilterTests(unittest.TestCase):
+    def test_trend_filters_use_reduced_adx_thresholds(self):
+        metrics = {
+            "fifteen_minute_close": 106.0,
+            "fifteen_minute_ema20": 105.0,
+            "fifteen_minute_ema50": 100.0,
+            "fifteen_minute_adx": 14.0,
+            "five_minute_close": 102.0,
+            "five_minute_ema20": 100.0,
+            "five_minute_fast_ema": 102.0,
+            "five_minute_slow_ema": 101.0,
+            "five_minute_adx": 16.0,
+            "minute_close": 103.0,
+            "previous_minute_close": 102.0,
+            "minute_ema9": 102.5,
+            "minute_fast_ema": 102.5,
+            "minute_slow_ema": 102.0,
+            "rsi": 55.0,
+        }
+
+        filters = CodespaceSelfImprovingRobot._momentum_filters("CE", metrics)
+        self.assertEqual(True, filters["15m"])
+        self.assertEqual(True, filters["5m"])
+
+        metrics["fifteen_minute_adx"] = 13.9
+        metrics["five_minute_adx"] = 15.9
+        filters = CodespaceSelfImprovingRobot._momentum_filters("CE", metrics)
+        self.assertEqual(False, filters["15m"])
+        self.assertEqual(False, filters["5m"])
+
     def test_downtrend_accepts_momentum_below_old_rsi_floor(self):
         metrics = {
             "fifteen_minute_close": 95.0,

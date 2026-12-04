@@ -1,0 +1,27 @@
+[
+    {
+        "timestamp": 1794302395.1525536,
+        "strategy": "THETA_DECAY_HARVEST",
+        "pnl": 100.0
+    },
+    {
+        "timestamp": 1794302397.1530278,
+        "strategy": "THETA_DECAY_HARVEST",
+        "pnl": 100.0
+    },
+    {
+        "timestamp": 1794302399.1545036,
+        "strategy": "THETA_DECAY_HARVEST",
+        "pnl": 100.0
+    },
+    {
+        "timestamp": 1794302401.156325,
+        "strategy": "THETA_DECAY_HARVEST",
+        "pnl": 100.0
+    },
+    {
+        "timestamp": 1794302403.1570735,
+        "strategy": "SCALP_LONG",
+        "pnl": 250.0
+    }
+]

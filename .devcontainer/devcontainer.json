@@ -1,0 +1,7 @@
+{
+  "postCreateCommand": "pip install kiteconnect pandas ta",
+  "containerEnv": {
+    "KITE_API_KEY": "${localEnv:KITE_API_KEY}",
+    "KITE_API_SECRET": "${localEnv:KITE_API_SECRET}"
+  }
+}

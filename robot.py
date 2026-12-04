@@ -350,13 +350,13 @@ class CodespaceSelfImprovingRobot:
                     values["fifteen_minute_close"]
                     < values["fifteen_minute_ema20"]
                     < values["fifteen_minute_ema50"]
-                    and values["fifteen_minute_adx"] >= 20.0
+                    and values["fifteen_minute_adx"] >= 14.0
                 ),
                 "5m": (
                     values["five_minute_close"] < values["five_minute_ema20"]
                     and values["five_minute_fast_ema"]
                     < values["five_minute_slow_ema"]
-                    and values["five_minute_adx"] >= 25.0
+                    and values["five_minute_adx"] >= 16.0
                 ),
                 "1m": (
                     values["minute_close"] < values["minute_ema9"]
@@ -370,13 +370,13 @@ class CodespaceSelfImprovingRobot:
                 values["fifteen_minute_close"]
                 > values["fifteen_minute_ema20"]
                 > values["fifteen_minute_ema50"]
-                and values["fifteen_minute_adx"] >= 20.0
+                and values["fifteen_minute_adx"] >= 14.0
             ),
             "5m": (
                 values["five_minute_close"] > values["five_minute_ema20"]
                 and values["five_minute_fast_ema"]
                 > values["five_minute_slow_ema"]
-                and values["five_minute_adx"] >= 25.0
+                and values["five_minute_adx"] >= 16.0
             ),
             "1m": (
                 values["minute_close"] > values["minute_ema9"]
